@@ -113,7 +113,7 @@ test('LLM fingerprint: stable for equivalent URLs, changes when provider/model/k
   assert.notEqual(llmOptionsFingerprint({ ...optionsBase, llmProvider: 'codex' }), optionsFp);
   assert.notEqual(llmOptionsFingerprint({ ...optionsBase, llmModel: 'codex/gpt-6-luna' }), optionsFp);
   assert.notEqual(llmOptionsFingerprint({ ...optionsBase, llmEnabled: false }), optionsFp);
-  assert.equal(LLM_PROMPT_VERSION, 4);
+  assert.equal(LLM_PROMPT_VERSION, 5);
 });
 
 test('selectLlmItems: latest 20 posts, ascending, valid fields only', () => {
@@ -154,20 +154,26 @@ test('buildLlmMessages: system prompt plus JSON payload with UTC and Pacific tim
   assert.equal(payload.tweets[1].pacific, '2026-12-27 16:04 PST');
   assert.match(payload.tweets[1].text, /something was pressed/);
 
-  // The model gets every parsed field, not just a thin text projection.
+  // The model gets only the announcement content and publication time.
   const allMessages = buildLlmMessages(selectLlmItems(items, NOW), NOW);
   const allSent = JSON.parse(allMessages[1].content).tweets;
   const rich = selectLlmItems(items, NOW).find(item => item.id === '2136995950824673692');
   const sentRich = allSent.find(item => item.id === rich.id);
-  assert.deepEqual(sentRich, { ...rich, utc: '2026-12-27T01:21:52.000Z', pacific: '2026-12-26 17:21 PST' });
-  assert.match(sentRich.rss.rawXml, /<blockquote>/);
-  assert.match(sentRich.rss.descriptionHtml, /<blockquote>/);
-  assert.match(sentRich.rss.descriptionHtml, /It is time/);
+  assert.deepEqual(sentRich, {
+    id: rich.id,
+    text: rich.text,
+    utc: '2026-12-27T01:21:52.000Z',
+    pacific: '2026-12-26 17:21 PST',
+  });
+  assert.deepEqual(Object.keys(sentRich).sort(), ['id', 'pacific', 'text', 'utc']);
+  assert.equal(sentRich.rss, undefined);
+  assert.equal(sentRich.api, undefined);
+  assert.equal(JSON.stringify(sentRich).includes('It is time'), false, 'quoted context is not sent to the model');
   assert.match(sentRich.text, /Plus reset got a bit stuck/);
-  assert.ok(!sentRich.text.includes('It is time'), 'quote stays available only as quote context');
-  assert.match(LLM_SYSTEM_PROMPT, /rss\.rawXml/);
-  assert.match(LLM_SYSTEM_PROMPT, /raw_text\/facets/);
-  assert.match(LLM_SYSTEM_PROMPT, /rss\.descriptionHtml blockquotes/);
+  assert.ok(!sentRich.text.includes('It is time'), 'quoted text is excluded from the post body');
+  assert.match(LLM_SYSTEM_PROMPT, /top-level post text/);
+  assert.match(LLM_SYSTEM_PROMPT, /Interaction counts, reposts, media, quoted\/reply metadata/);
+  assert.match(LLM_SYSTEM_PROMPT, /deliberately excluded/);
 });
 
 test('extractJsonObject: handles plain JSON, fenced JSON and surrounding prose; rejects bad output', () => {
@@ -393,13 +399,46 @@ test('analyzeWithLlm: success merges cycles, caches by input/config, and refresh
   assert.equal(calls, 3, 'a new tweet must invalidate the cache');
 
   const metadataChanged = items.map(item => item.id === '2137338978378641753'
-    ? { ...item, rss: { ...item.rss, title: 'changed metadata only' } }
+    ? {
+        ...item,
+        rss: {
+          ...item.rss,
+          title: 'changed RSS metadata only',
+          descriptionHtml: item.rss.descriptionHtml + '<p>changed quoted context</p>',
+          rawXml: item.rss.rawXml + ' ',
+        },
+        api: {
+          metrics: { likes: 9999, replies: 888, reposts: 777 },
+          media: [{ type: 'photo', url: 'https://example.test/changed-media.jpg' }],
+          quote: { id: '9999999999999999999', text: 'changed quote' },
+          replying_to: 'somebody',
+        },
+        embed: { changed: true },
+      }
     : item);
   const withMetadata = await analyzeWithLlm({ items: metadataChanged, now: Date.parse('2026-12-28T08:20:00.000Z'), ruleAnalysis, llmOptions, previousCache: first.cache, callModel });
   assert.equal(withMetadata.meta.status, 'ok');
-  assert.equal(withMetadata.meta.cached, false);
-  assert.notEqual(withMetadata.cache.key, first.cache.key);
-  assert.equal(calls, 4, 'metadata-only changes are new model input and must invalidate the cache');
+  assert.equal(withMetadata.meta.cached, true);
+  assert.equal(withMetadata.cache.key, first.cache.key);
+  assert.equal(calls, 3, 'likes, replies, media, quote and RSS metadata changes must not call the model again');
+
+  const editedText = items.map(item => item.id === '2137338978378641753'
+    ? { ...item, text: item.text + ' Additional words.' }
+    : item);
+  const withEditedText = await analyzeWithLlm({ items: editedText, now: Date.parse('2026-12-28T08:30:00.000Z'), ruleAnalysis, llmOptions, previousCache: first.cache, callModel });
+  assert.equal(withEditedText.meta.status, 'ok');
+  assert.equal(withEditedText.meta.cached, false);
+  assert.notEqual(withEditedText.cache.key, first.cache.key);
+  assert.equal(calls, 4, 'a changed post text must invalidate the cache');
+
+  const editedTime = items.map(item => item.id === '2137338978378641753'
+    ? { ...item, createdMs: item.createdMs - 60_000, createdAt: new Date(item.createdMs - 60_000).toISOString() }
+    : item);
+  const withEditedTime = await analyzeWithLlm({ items: editedTime, now: Date.parse('2026-12-28T08:40:00.000Z'), ruleAnalysis, llmOptions, previousCache: first.cache, callModel });
+  assert.equal(withEditedTime.meta.status, 'ok');
+  assert.equal(withEditedTime.meta.cached, false);
+  assert.notEqual(withEditedTime.cache.key, first.cache.key);
+  assert.equal(calls, 5, 'a changed publication time must invalidate the cache');
 });
 
 test('analyzeWithLlm: spyware/follow-up tweets resolve to 2026-12-30 00:00 UTC (Asia/Shanghai 08:00) and reuse cache', async () => {
