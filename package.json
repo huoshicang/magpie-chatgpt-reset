@@ -1,6 +1,6 @@
 {
   "name": "magpie-chatgpt-reset",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "A Magpie plugin page that shows the latest ChatGPT reset times announced by @thsottiaux on X.",
   "type": "module",
   "main": "./index.mjs",
