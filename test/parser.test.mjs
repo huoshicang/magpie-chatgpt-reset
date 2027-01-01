@@ -353,35 +353,39 @@ test('"ship a reset" schedules a reset, and a day-only follow-up inherits 4pm PS
   };
   const now = Date.parse('2026-12-29T02:23:00.000Z');
   const analysis = analyzeTweets([...items, spy, followUp], now);
-  assert.equal(analysis.cycles.length, 9);
-  const today = analysis.cycles.find(cycle => cycle.scheduleTweetId === spyId);
-  assert.equal(today.scheduledAt, Date.parse('2026-12-29T00:00:00.000Z'));
-  assert.equal(today.scheduledPrecision, 'exact');
-  assert.equal(today.scheduledRelation, 'by');
-  assert.equal(today.scheduleInheritedClock, undefined);
-  const tomorrow = analysis.cycles.find(cycle => cycle.scheduleTweetId === followUpId);
-  assert.equal(tomorrow.scheduledAt, Date.parse('2026-12-30T00:00:00.000Z'));
-  assert.equal(tomorrow.scheduledPrecision, 'exact');
-  assert.equal(tomorrow.scheduledRelation, 'by');
-  assert.equal(tomorrow.scheduleInheritedClock, true);
-  assert.equal(tomorrow.scheduleTweetId, followUpId);
+  assert.equal(analysis.cycles.length, 8);
+  const combined = analysis.cycles.find(cycle => cycle.scheduleTweetId === followUpId);
+  assert.equal(combined.scheduledAt, Date.parse('2026-12-30T00:00:00.000Z'));
+  assert.equal(combined.scheduledPrecision, 'exact');
+  assert.equal(combined.scheduledRelation, 'by');
+  assert.equal(combined.scheduleInheritedClock, true);
+  assert.equal(combined.scheduleTweetId, followUpId);
 
-  // The 4pm PST announcement for "today" is already past at this instant;
-  // the next upcoming target must be tomorrow's inherited 4pm PST target.
+  // The "tomorrow" follow-up inherits the same 4pm PST target and updates the
+  // original announcement instead of creating a duplicate reset cycle.
   const state = summarize(analysis, now);
   assert.equal(state.upcoming?.scheduleTweetId, followUpId);
   assert.equal(state.upcoming?.scheduledAt, Date.parse('2026-12-30T00:00:00.000Z'));
   // Beijing is UTC+8 year-round, with no DST.
   assert.equal(new Date(state.upcoming.scheduledAt + 8 * HOUR).toISOString(), '2026-12-30T08:00:00.000Z');
 
-  // Without a follow-up tweet, the first tweet still parses on its own
-  // Pacific date rather than rolling into the next day. At 01:00Z that target
-  // is one hour past, so the fallback shows it as the overdue pending reset.
+  // The bare "ship a reset by 4pm PST" announcement posted at 15:03 PST is
+  // directly the next Pacific day's 16:00 deadline (Beijing Dec 30 08:00).
+  const spyTiming = parseScheduleTiming(spy.text, spy.createdMs);
+  assert.equal(spyTiming.at, Date.parse('2026-12-30T00:00:00.000Z'));
+  assert.equal(spyTiming.inferredNextDay, true);
+  // An in-progress "propagated by 6pm PST" posted at 17:37 PST keeps that
+  // same-day clock; it must not be rolled to the following day.
+  const inProgress = parseScheduleTiming("OK. We're going, will be propagated by 6pm PST.", Date.parse('2026-12-30T01:37:03.000Z'));
+  assert.equal(inProgress.at, Date.parse('2026-12-30T02:00:00.000Z'));
+  assert.equal(inProgress.inferredNextDay, false);
+
+  // Without a follow-up tweet, the first tweet still resolves to the next day.
   const onlyTodayNow = Date.parse('2026-12-29T01:00:00.000Z');
   const rulesOnlyToday = analyzeTweets([...items, spy], onlyTodayNow);
   const onlyTodayState = summarize(rulesOnlyToday, onlyTodayNow);
   assert.equal(onlyTodayState.upcoming?.scheduleTweetId, spyId);
-  assert.equal(onlyTodayState.upcoming?.scheduledAt, Date.parse('2026-12-29T00:00:00.000Z'));
+  assert.equal(onlyTodayState.upcoming?.scheduledAt, Date.parse('2026-12-30T00:00:00.000Z'));
   assert.equal(rulesOnlyToday.cycles.length, 8);
 });
 

@@ -32,6 +32,7 @@
     tickTimer: null,
     watchTimer: null,
     historyOpen: false,
+    llmOpen: true,
     settingsOpen: false,
     settingsSaving: false,
     settingsError: null,
@@ -490,6 +491,69 @@
     return details;
   }
 
+  function buildLlmResults(data) {
+    var llm = data && data.llm ? data.llm : null;
+    if (!llm || !llm.enabled) return null;
+    var results = Array.isArray(llm.results) ? llm.results : [];
+    var raw = llm.rawResponse ? String(llm.rawResponse) : '';
+    if (!results.length && !raw) return null;
+
+    var details = h('details', { class: 'history llm-results' });
+    details.open = Boolean(state.llmOpen);
+    details.addEventListener('toggle', function () {
+      state.llmOpen = Boolean(details.open);
+    });
+    var modelLabel = String(llm.model || L('大模型', 'LLM'));
+    if (llm.cached) modelLabel += ' · ' + L('使用缓存', 'cached');
+    var summary = h('summary', { class: 'history-summary' },
+      h('span', { class: 'history-title' }, L('大模型返回', 'Model output')),
+      h('span', { class: 'settings-mode llm-model' }, modelLabel),
+      h('span', { class: 'history-count' }, results.length ? String(results.length) : '!'),
+      h('span', { class: 'chev', 'aria-hidden': 'true' }, '▾')
+    );
+    details.appendChild(summary);
+
+    var body = h('div', { class: 'llm-body' });
+    if (llm.status === 'error') {
+      body.appendChild(h('p', { class: 'warning' }, L(
+        '大模型返回无效，已回退到本地规则：' + String(llm.error || 'invalid response'),
+        'Invalid model output; using local rules: ' + String(llm.error || 'invalid response')
+      )));
+    }
+    if (raw) {
+      body.appendChild(h('div', { class: 'llm-subhead' }, L('原始返回', 'Raw response')));
+      body.appendChild(h('pre', { class: 'llm-raw' }, raw));
+    }
+    if (results.length) {
+      body.appendChild(h('div', { class: 'llm-subhead' }, L('逐条结果', 'Per-post results')));
+      var list = h('div', { class: 'llm-list' });
+      for (var i = 0; i < results.length; i++) {
+        var result = results[i] || {};
+        var answer = result.kind === 'time' && result.time
+          ? String(result.time)
+          : (result.kind === 'none' ? L('没有', 'None') : String(result.raw || '—'));
+        var head = h('div', { class: 'llm-item-head' },
+          h('span', { class: 'llm-index' }, String(result.index || (i + 1))),
+          h('a', {
+            class: 'llm-post-time',
+            href: 'https://x.com/thsottiaux/status/' + String(result.id || ''),
+            target: '_blank', rel: 'noopener',
+            title: L('在 X 查看原文', 'View on X')
+          }, fmtTime(result.createdMs, 'datetime') + ' ↗'),
+          h('span', { class: 'llm-answer ' + (result.kind === 'time' ? 'is-time' : 'is-none') }, answer)
+        );
+        var text = String(result.text || '');
+        var item = h('div', { class: 'llm-item' }, head,
+          h('p', { class: 'llm-item-text', title: text }, text)
+        );
+        list.appendChild(item);
+      }
+      body.appendChild(list);
+    }
+    details.appendChild(body);
+    return details;
+  }
+
   function applyLlmOptions(options) {
     var source = options || {};
     state.llm = {
@@ -609,8 +673,8 @@
       h('span', { class: 'setting-toggle-text' },
         h('span', { class: 'setting-toggle-title' }, L('使用大模型辅助解析', 'Use an LLM for parsing')),
         h('span', { class: 'setting-toggle-desc' }, L(
-          '可选。开启后，宿主通过 Magpie 网关调用你在 Magpie 中配置的模型供应商，把最新的 @thsottiaux 公开推文交给大模型提取重置周期；请求失败或输出无效时自动回退到本地规则。无需在插件里填写 API Key。',
-          'Optional. The host uses your Magpie-configured model provider through the Magpie gateway to extract reset cycles from the latest @thsottiaux posts. Falls back to local rules if the request or output is invalid. No API key needed in this plugin.'
+          '可选。开启后，宿主通过 Magpie 网关调用你在 Magpie 中配置的模型供应商，每次把最新 5 篇 @thsottiaux 原创推文（跳过回复和转发）的北京时间发布时间和正文交给大模型；大模型逐条返回重置时间（北京时间）或“没有”，原始返回和逐条结果会直接展示在本页。模型补出的时间也可以成为新的重置预告；重置的开始、进行中和完成仍由本地规则识别。请求失败或输出无效时自动回退到本地规则。无需在插件里填写 API Key。',
+          'Optional. On each request, the host sends the Beijing publication time and text of the latest 5 original @thsottiaux posts (skipping replies and reposts) to your Magpie-configured provider through the Magpie gateway. The model returns a reset time (Beijing time) or none for each post; both its raw response and per-post results are shown on this page. A time supplied by the model can also create a new reset announcement. Local rules still identify reset starts, progress and completion. Falls back to local rules if the request or output is invalid. No API key needed in this plugin.'
         ))
       )
     ));
@@ -671,8 +735,8 @@
     ));
     body.appendChild(grid);
     body.appendChild(h('p', { class: 'settings-hint' }, L(
-      '请求经由本机 Magpie 网关发往你在 Magpie 中配置的供应商，使用网关凭据，无需在此填写 Base URL 或 API Key。供应商选“Magpie 网关”时自动使用网关列出的第一个模型；也可以只选供应商或进一步指定模型。每次只发送最新 20 条公开推文，输入与配置未变时复用缓存，不重复调用。',
-      'Requests go through the local Magpie gateway to the provider configured in Magpie, using the gateway credentials; no Base URL or API key is needed here. With “Magpie gateway” selected, the first model listed by the gateway is used; you can also pick a provider or a specific model. Only the latest 20 public posts are sent, and cached results are reused while input and settings are unchanged.'
+      '请求经由本机 Magpie 网关发往你在 Magpie 中配置的供应商，使用网关凭据，无需在此填写 Base URL 或 API Key。供应商选“Magpie 网关”时自动使用网关列出的第一个模型；也可以只选供应商或进一步指定模型。每次发送最新 5 篇原创推文的时间与正文；这 5 篇的内容、提示词与配置未变时复用缓存，不重复调用大模型。',
+      'Requests go through the local Magpie gateway to the provider configured in Magpie, using the gateway credentials; no Base URL or API key is needed here. With “Magpie gateway” selected, the first model listed by the gateway is used; you can also pick a provider or a specific model. Only the time and text of the latest 5 original posts are sent. When those posts, the prompts and the settings are unchanged, the cached model result is reused without another call.'
     )));
     if (data && data.llmCatalog && !data.llmCatalog.available) {
       body.appendChild(h('p', { class: 'warning' }, L(
@@ -728,6 +792,11 @@
       llm.model || '',
       llm.cached ? 1 : 0,
       llm.optionsHash || '',
+      llm.updatedAt || 0,
+      llm.rawResponse || '',
+      (llm.results || []).map(function (result) {
+        return [result.id || '', result.kind || '', result.time || '', result.raw || ''].join(':');
+      }).join(','),
       (catalog.models || []).length,
       catalog.available ? 1 : 0
     ].join('|');
@@ -850,6 +919,8 @@
     root.appendChild(heroNode);
 
     var history = buildHistory(data);
+    var llmResults = buildLlmResults(data);
+    if (llmResults) root.appendChild(llmResults);
     if (history) root.appendChild(history);
     root.appendChild(buildSettings(data));
     root.appendChild(buildFooter(data));

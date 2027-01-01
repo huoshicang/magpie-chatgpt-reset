@@ -1,633 +1,319 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
-import http from 'node:http';
-import { parseRssFeed, analyzeTweets, summarize, ZONE, endOfLocalDay, HOUR } from '../lib/parser.mjs';
 import {
-  LLM_PROMPT_VERSION,
-  LLM_LATEST_COUNT,
-  llmConfigFromOptions,
-  isLlmConfigured,
-  chatEndpointFor,
-  llmConfigFingerprint,
-  llmOptionsFingerprint,
-  selectLlmItems,
-  LLM_SYSTEM_PROMPT,
-  buildLlmMessages,
-  extractJsonObject,
-  parseChatCompletion,
-  validateLlmResult,
-  mergeLlmResult,
-  analyzeWithLlm,
+  LLM_PROMPT_VERSION, LLM_LATEST_COUNT, LLM_SYSTEM_PROMPT,
+  selectLlmItems, isOriginalPost, buildLlmMessages, beijingStamp,
+  parseChatCompletion, parseLlmTimeAnswer, parseLlmBatchAnswer,
+  analyzeWithLlm, llmConfigFromOptions, llmConfigFingerprint,
 } from '../lib/llm.mjs';
-import { _internal } from '../index.mjs';
+import { analyzeTweets, HOUR } from '../lib/parser.mjs';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const NOW = Date.parse('2026-12-28T08:00:00.000Z');
-const items = parseRssFeed(readFileSync(join(here, 'fixtures', 'feed_sample.xml'), 'utf8'));
-const ruleAnalysis = analyzeTweets(items, NOW);
-
-const SPY_ID = '2137685978311720999';
-const FOLLOW_UP_ID = '2137714741552595054';
-const spywareReset = {
-  id: SPY_ID,
-  text: "We thought about shipping some spyware, but instead we're going to stick to the script and ship a reset by 4pm PST. Enjoy.",
-  createdAt: '2026-12-28T23:03:48.000Z',
-  createdMs: Date.parse('2026-12-28T23:03:48.000Z'),
-  source: 'rss',
-};
-const followUpReset = {
-  id: FOLLOW_UP_ID,
-  text: '@mgeorgi We will reset again tomorrow',
-  createdAt: '2026-12-29T00:58:05.000Z',
-  createdMs: Date.parse('2026-12-29T00:58:05.000Z'),
-  source: 'rss',
-};
-const followItems = [...items, spywareReset, followUpReset];
-const FOLLOW_NOW = Date.parse('2026-12-29T02:23:00.000Z');
-const followPayload = {
-  cycles: [
-    { schedule: { tweetId: SPY_ID, date: '2026-12-28', time: '16:00', precision: 'exact', relation: 'by' }, confidence: 0.9 },
-    { schedule: { tweetId: FOLLOW_UP_ID, date: '2026-12-29', time: null, precision: 'day', relation: 'unknown' }, confidence: 0.85 },
-  ],
+const NOW = Date.parse('2027-01-02T02:00:00Z');
+const CFG = {
+  llmEnabled: true,
+  llmProvider: 'codex',
+  'llmModel': 'test/model',
+  llmBaseUrl: 'http://127.0.0.1:3425/v1',
+  llmApiKey: 'magpie',
 };
 
-// One accurate reset on 2026-12-26/27, using only real tweet ids from the feed:
-//   2136595292728484104  Dec 25 22:49 UTC  'Second reset landing tomorrow by 4pm PST'
-//   2136950463580999714  Dec 26 22:21 UTC  'It is time'
-//   2136950577896870018  Dec 26 22:21 UTC  'Give it 15 mins, should be all set'
-//   2136995950824673692  Dec 27 01:21 UTC  '... done now.'
-const validPayload = {
-  cycles: [{
-    schedule: { tweetId: '2136595292728484104', date: '2026-12-26', time: '16:00', precision: 'exact', relation: 'by' },
-    start: { tweetId: '2136950463580999714', date: null, time: null },
-    duration: { tweetId: '2136950577896870018', minMinutes: 15, maxMinutes: 15 },
-    done: { tweetId: '2136995950824673692', kind: 'explicit' },
-    confidence: 0.95,
-  }],
-};
+function post(id, text, iso, extra = {}) {
+  return { id, text, createdAt: iso, createdMs: Date.parse(iso), source: 'rss', ...extra };
+}
 
-const completion = (payload, extra = {}) => ({
-  model: 'mock-model',
-  usage: { total_tokens: 42 },
-  choices: [{ message: { content: JSON.stringify(payload) } }],
-  ...extra,
-});
+// The five original posts that were actually the latest five in the live
+// snapshot used to test this release. Six newer @replies were excluded.
+const LATEST_FIVE = [
+  {
+    id: '2138488687654748540', text: 'I want to say that we’re sorry.\nThe amount of stuff we shipped in December is something we should have been way more transparent about.',
+    createdAt: '2026-12-31T04:13:28.000Z', createdMs: Date.parse('2026-12-31T04:13:28.000Z'), source: 'rss',
+  },
+  {
+    id: '2138705110570336332', text: 'On https://github.com/openai/codex/issues/71902\nFirst, if you are reading this, thank you for caring.',
+    createdAt: '2026-12-31T18:33:28.000Z', createdMs: Date.parse('2026-12-31T18:33:28.000Z'), source: 'rss',
+  },
+  {
+    id: '2138708920264990785', text: 'Great questions. Let me go through them one by one',
+    createdAt: '2026-12-31T18:48:36.000Z', createdMs: Date.parse('2026-12-31T18:48:36.000Z'), source: 'rss',
+  },
+  {
+    id: '2138759663550452084', text: '5pm PST',
+    createdAt: '2026-12-31T22:10:14.000Z', createdMs: Date.parse('2026-12-31T22:10:14.000Z'), source: 'rss',
+  },
+  {
+    id: '2138805081932001443', text: 'Happy new year to everyone in Europe and Asia. Enjoy a full usage reset to start the year in style.',
+    createdAt: '2027-01-01T01:10:43.000Z', createdMs: Date.parse('2027-01-01T01:10:43.000Z'), source: 'rss',
+  },
+];
+const LATEST_ANSWER = '1：没有\n2：没有\n3：没有\n4：2027-01-02 09:00\n5：没有';
 
-test('LLM config: normalizes options, default endpoint and configured check', () => {
-  const config = llmConfigFromOptions({
-    llmEnabled: true,
-    llmProvider: '  codex  ',
-    llmBaseUrl: '  https://example.test/v1/  ',
-    llmModel: '  gpt-test  ',
-    llmApiKey: '  sk-test  ',
+async function analyze(items, answer, options = CFG, previousCache = null, now = NOW) {
+  const calls = [];
+  const rules = analyzeTweets(items, now);
+  const result = await analyzeWithLlm({
+    items, now, ruleAnalysis: rules, llmOptions: options, previousCache,
+    callModel: async (messages, config) => {
+      calls.push({ messages, config });
+      const content = typeof answer === 'function' ? answer(calls.length) : answer;
+      if (content instanceof Error) throw content;
+      return { choices: [{ message: { content } }], model: 'gateway-test-model' };
+    },
   });
-  assert.deepEqual(config, { enabled: true, provider: 'codex', baseUrl: 'https://example.test/v1', model: 'gpt-test', apiKey: 'sk-test' });
-  assert.equal(isLlmConfigured(config), true);
-  assert.equal(isLlmConfigured({ ...config, model: '' }), false);
-  assert.equal(isLlmConfigured({ ...config, enabled: false }), false);
-  assert.equal(isLlmConfigured({ ...config, baseUrl: '' }), false);
-  assert.equal(isLlmConfigured(llmConfigFromOptions()), false);
-  assert.equal(chatEndpointFor('https://example.test/v1'), 'https://example.test/v1/chat/completions');
-  assert.equal(chatEndpointFor('http://localhost:11434/v1/'), 'http://localhost:11434/v1/chat/completions');
-  assert.equal(chatEndpointFor('https://example.test/v1/chat/completions'), 'https://example.test/v1/chat/completions');
-  assert.equal(chatEndpointFor(''), '');
+  return { ...result, rules, calls };
+}
+
+test('prompt version and selection use exactly the latest five original posts', () => {
+  assert.equal(LLM_PROMPT_VERSION, 8);
+  assert.equal(LLM_LATEST_COUNT, 5);
+  assert.equal(selectLlmItems(LATEST_FIVE, NOW).length, 5);
+
+  const originals = [];
+  for (let i = 1; i <= 7; i++) {
+    originals.push(post('p' + i, 'original ' + i, new Date(NOW - (10 - i) * HOUR).toISOString()));
+  }
+  const newer = [
+    post('reply-text', '@someone reply', '2027-01-02T01:59:00Z'),
+    post('retweet', 'RT @someone: hello', '2027-01-02T01:58:00Z'),
+    post('reply-meta', 'reply with metadata', '2027-01-02T01:57:00Z', { replying_to: 'someone' }),
+    post('future', 'scheduled post', '2027-01-02T03:00:00Z'),
+    ...originals,
+  ];
+  assert.equal(selectLlmItems(newer, NOW).map(item => item.id).join(','), 'p3,p4,p5,p6,p7');
+  assert.equal(isOriginalPost(newer.find(item => item.id === 'reply-text')), false);
+  assert.equal(isOriginalPost(newer.find(item => item.id === 'retweet')), false);
+  assert.equal(isOriginalPost(newer.find(item => item.id === 'reply-meta')), false);
+  assert.deepEqual(Object.keys(selectLlmItems(LATEST_FIVE, NOW)[0]).sort(), ['createdMs', 'id', 'text']);
 });
 
-test('LLM fingerprint: stable for equivalent URLs, changes when provider/model/key/enabled change', () => {
-  const base = { llmEnabled: true, llmProvider: 'codex', llmBaseUrl: 'https://a.test/v1', llmModel: 'm1', llmApiKey: 'k1' };
-  const fp = llmConfigFingerprint(base);
-  assert.match(fp, /^[0-9a-f]{24}$/);
-  assert.equal(llmConfigFingerprint({ ...base, llmBaseUrl: 'https://a.test/v1/' }), fp);
-  assert.notEqual(llmConfigFingerprint({ ...base, llmProvider: 'other' }), fp);
-  assert.notEqual(llmConfigFingerprint({ ...base, llmModel: 'm2' }), fp);
-  assert.notEqual(llmConfigFingerprint({ ...base, llmApiKey: 'k2' }), fp);
-  assert.notEqual(llmConfigFingerprint({ ...base, llmEnabled: false }), fp);
-  assert.notEqual(llmConfigFingerprint({ ...base, llmBaseUrl: 'https://b.test/v1' }), fp);
-  const optionsBase = { llmEnabled: true, llmProvider: '', llmModel: '' };
-  const optionsFp = llmOptionsFingerprint(optionsBase);
-  assert.match(optionsFp, /^[0-9a-f]{24}$/);
-  assert.equal(llmOptionsFingerprint({ ...optionsBase, llmBaseUrl: 'https://ignored.test/v1', llmApiKey: 'ignored' }), optionsFp);
-  assert.notEqual(llmOptionsFingerprint({ ...optionsBase, llmProvider: 'codex' }), optionsFp);
-  assert.notEqual(llmOptionsFingerprint({ ...optionsBase, llmModel: 'codex/gpt-6-luna' }), optionsFp);
-  assert.notEqual(llmOptionsFingerprint({ ...optionsBase, llmEnabled: false }), optionsFp);
-  assert.equal(LLM_PROMPT_VERSION, 5);
-});
-
-test('selectLlmItems: latest 20 posts, ascending, valid fields only', () => {
-  const selected = selectLlmItems(items, NOW);
-  assert.equal(LLM_LATEST_COUNT, 20);
-  assert.equal(selected.length, 20);
-  assert.equal(selected[0].id, '2125299248782778588'); // oldest of the latest 20 posts in the fixture
-  assert.equal(selected.at(-1).id, '2137338978378641753');
-  assert.ok(selected.every(item => item.createdMs <= NOW));
-  for (let i = 1; i < selected.length; i++) assert.ok(selected[i - 1].createdMs <= selected[i].createdMs);
-  assert.ok(selected.every(item => item.text && item.id));
-  const many = [];
-  for (let i = 0; i < 200; i++) many.push({ id: String(1000 + i), text: 'tweet ' + i, createdMs: NOW - i * 60_000 });
-  many.push({ id: 'bad', text: '', createdMs: NOW });
-  const capped = selectLlmItems(many, NOW);
-  assert.equal(capped.length, 20);
-  assert.equal(capped[0].id, '1019');
-  assert.equal(capped.at(-1).id, '1000');
-  assert.ok(capped.every((item, i) => i === 0 || capped[i - 1].createdMs <= item.createdMs));
-});
-
-test('buildLlmMessages: system prompt plus JSON payload with UTC and Pacific times', () => {
-  const selected = selectLlmItems(items, NOW).slice(-2);
-  const messages = buildLlmMessages(selected, NOW);
+test('batch request sends Beijing post times and top-level text only', () => {
+  const decorated = LATEST_FIVE.map(item => ({
+    ...item,
+    likes: 999, replying_to: null, quoted: { text: 'QUOTED PRIVATE MARKER' },
+    rss: { rawXml: '<item>RSS-ONLY-MARKER</item>', descriptionHtml: '<p>HTML-ONLY-MARKER</p>' },
+  }));
+  const messages = buildLlmMessages(selectLlmItems(decorated, NOW), CFG);
   assert.equal(messages.length, 2);
   assert.equal(messages[0].role, 'system');
   assert.equal(messages[0].content, LLM_SYSTEM_PROMPT);
-  assert.match(LLM_SYSTEM_PROMPT, /America\/Los_Angeles/);
-  assert.match(LLM_SYSTEM_PROMPT, /Return only a JSON object/);
-  assert.match(LLM_SYSTEM_PROMPT, /inherit that previous day's clock time/);
-  assert.equal(messages[1].role, 'user');
-  const payload = JSON.parse(messages[1].content);
-  assert.equal(payload.nowUtc, new Date(NOW).toISOString());
-  assert.match(payload.nowPacific, /^2026-12-28 00:00 PST$/);
-  assert.equal(payload.tweets.length, 2);
-  assert.equal(payload.tweets[1].id, '2137338978378641753');
-  assert.equal(payload.tweets[1].utc, '2026-12-28T00:04:56.000Z');
-  assert.equal(payload.tweets[1].pacific, '2026-12-27 16:04 PST');
-  assert.match(payload.tweets[1].text, /something was pressed/);
-
-  // The model gets only the announcement content and publication time.
-  const allMessages = buildLlmMessages(selectLlmItems(items, NOW), NOW);
-  const allSent = JSON.parse(allMessages[1].content).tweets;
-  const rich = selectLlmItems(items, NOW).find(item => item.id === '2136995950824673692');
-  const sentRich = allSent.find(item => item.id === rich.id);
-  assert.deepEqual(sentRich, {
-    id: rich.id,
-    text: rich.text,
-    utc: '2026-12-27T01:21:52.000Z',
-    pacific: '2026-12-26 17:21 PST',
-  });
-  assert.deepEqual(Object.keys(sentRich).sort(), ['id', 'pacific', 'text', 'utc']);
-  assert.equal(sentRich.rss, undefined);
-  assert.equal(sentRich.api, undefined);
-  assert.equal(JSON.stringify(sentRich).includes('It is time'), false, 'quoted context is not sent to the model');
-  assert.match(sentRich.text, /Plus reset got a bit stuck/);
-  assert.ok(!sentRich.text.includes('It is time'), 'quoted text is excluded from the post body');
-  assert.match(LLM_SYSTEM_PROMPT, /top-level post text/);
-  assert.match(LLM_SYSTEM_PROMPT, /Interaction counts, reposts, media, quoted\/reply metadata/);
-  assert.match(LLM_SYSTEM_PROMPT, /deliberately excluded/);
-});
-
-test('extractJsonObject: handles plain JSON, fenced JSON and surrounding prose; rejects bad output', () => {
-  assert.deepEqual(extractJsonObject('{"cycles":[]}'), { cycles: [] });
-  assert.deepEqual(extractJsonObject('```json\n{"cycles":[]}\n```'), { cycles: [] });
-  assert.deepEqual(extractJsonObject('Sure, here it is: {"cycles":[1,2]} thanks'), { cycles: [1, 2] });
-  assert.throws(() => extractJsonObject(''), /empty response/);
-  assert.throws(() => extractJsonObject('no json here'), /did not contain a JSON object/);
-  assert.throws(() => extractJsonObject('{bad json}'), /invalid JSON/);
-});
-
-test('parseChatCompletion: accepts string or array content and rejects empty choices', () => {
-  const direct = parseChatCompletion({ choices: [{ message: { content: '{"cycles":[]}' } }], model: 'm' });
-  assert.deepEqual(direct.parsed, { cycles: [] });
-  assert.equal(direct.model, 'm');
-  const array = parseChatCompletion({ choices: [{ message: { content: [{ type: 'text', text: '{"cycles":' }, { text: '[]}' }] } }] });
-  assert.deepEqual(array.parsed, { cycles: [] });
-  assert.equal(array.model, null);
-  const asText = parseChatCompletion(JSON.stringify(completion({ cycles: [] })));
-  assert.deepEqual(asText.parsed, { cycles: [] });
-  assert.deepEqual(asText.usage, { total_tokens: 42 });
-  assert.throws(() => parseChatCompletion('not json'), /invalid JSON/);
-  assert.throws(() => parseChatCompletion({ choices: [] }), /no message content/);
-  assert.throws(() => parseChatCompletion(null), /empty response/);
-});
-
-test('validateLlmResult: builds a real cycle timeline from validated tweet ids', () => {
-  const result = validateLlmResult(validPayload, items, NOW);
-  assert.equal(result.cycles.length, 1);
-  const cycle = result.cycles[0];
-  assert.equal(cycle.id, 'llm-cycle-1-2136595292728484104');
-  assert.equal(cycle.parsedBy, 'llm');
-  assert.equal(cycle.confidence, 0.95);
-  assert.equal(cycle.scheduleTweetId, '2136595292728484104');
-  assert.equal(cycle.scheduledAt, Date.parse('2026-12-27T00:00:00.000Z'));
-  assert.equal(cycle.scheduledPrecision, 'exact');
-  assert.equal(cycle.scheduledRelation, 'by');
-  assert.equal(cycle.startTweetId, '2136950463580999714');
-  assert.equal(cycle.startAt, Date.parse('2026-12-26T22:21:07.000Z'));
-  assert.deepEqual(cycle.durationMinutes, [15, 15]);
-  assert.deepEqual(cycle.expectedDoneRange, [Date.parse('2026-12-26T22:36:07.000Z'), Date.parse('2026-12-26T22:36:07.000Z')]);
-  assert.equal(cycle.expectedDoneAt, Date.parse('2026-12-26T22:36:07.000Z'));
-  assert.equal(cycle.doneTweetId, '2136995950824673692');
-  assert.equal(cycle.doneAt, Date.parse('2026-12-27T01:21:52.000Z'));
-  assert.equal(cycle.doneKind, 'explicit');
-  assert.equal(result.events.length, 4);
-  assert.deepEqual(result.events.map(event => event.kinds[0]).sort(), ['done', 'duration', 'schedule', 'start']);
-  assert.ok(result.events.every(event => event.parsedBy === 'llm' && event.url.startsWith('https://x.com/thsottiaux/status/')));
-});
-
-test('validateLlmResult: eod and relative schedules, mostly kind, and skipped invalid cycles', () => {
-  const eodPayload = { cycles: [{ schedule: { tweetId: '2134162240869916889', date: '2026-12-20', time: null, precision: 'eod', relation: 'by' } }] };
-  const eod = validateLlmResult(eodPayload, items, NOW).cycles[0];
-  assert.equal(eod.scheduledAt, endOfLocalDay(2026, 12, 20, ZONE));
-  assert.equal(eod.scheduledPrecision, 'eod');
-  const relativePayload = { cycles: [{ schedule: { tweetId: '2137338978378641753', date: null, time: null, precision: 'relative', relativeMinutes: 60 } }] };
-  const relative = validateLlmResult(relativePayload, items, NOW).cycles[0];
-  assert.equal(relative.scheduledAt, Date.parse('2026-12-28T01:04:56.000Z'));
-  assert.equal(relative.scheduledPrecision, 'relative');
-  assert.equal(relative.scheduledRelation, 'around');
-  const mostly = { cycles: [{ ...validPayload.cycles[0], done: { tweetId: '2136595292728484104', kind: 'mostly' } }] };
-  const mostlyResult = validateLlmResult(mostly, items, NOW).cycles[0];
-  assert.equal(mostlyResult.doneKind, 'mostly');
-  assert.equal(mostlyResult.mostlyTweetId, '2136595292728484104');
-  // A valid cycle plus an invented tweet id: the invented one is dropped.
-  const mixed = { cycles: [...validPayload.cycles, { schedule: { tweetId: '9999999999999999999', date: '2026-12-28', time: '16:00', precision: 'exact' } }] };
-  const mixedResult = validateLlmResult(mixed, items, NOW);
-  assert.equal(mixedResult.cycles.length, 1);
-  assert.ok(mixedResult.events.every(event => event.id !== '9999999999999999999'));
-  assert.throws(() => validateLlmResult({ cycles: [{ schedule: { tweetId: '9999999999999999999' } }] }, items, NOW), /no valid reset cycles/);
-  assert.throws(() => validateLlmResult({ notCycles: [] }, items, NOW), /does not contain a cycles array/);
-  // Duplicate evidence is de-duplicated; low confidence cycles are dropped.
-  assert.equal(validateLlmResult({ cycles: [validPayload.cycles[0], validPayload.cycles[0]] }, items, NOW).cycles.length, 1);
-  assert.throws(() => validateLlmResult({ cycles: [{ ...validPayload.cycles[0], confidence: 0.05 }] }, items, NOW), /no valid reset cycles/);
-});
-
-test('validateLlmResult: day-only follow-up inherits the prior announcement clock, not arbitrary days', () => {
-  const result = validateLlmResult(followPayload, followItems, FOLLOW_NOW);
-  assert.equal(result.cycles.length, 2);
-  const today = result.cycles.find(cycle => cycle.scheduleTweetId === SPY_ID);
-  const tomorrow = result.cycles.find(cycle => cycle.scheduleTweetId === FOLLOW_UP_ID);
-  assert.equal(today.scheduledAt, Date.parse('2026-12-29T00:00:00.000Z'));
-  assert.equal(today.scheduledPrecision, 'exact');
-  assert.equal(today.scheduledRelation, 'by');
-  assert.equal(today.scheduleInheritedClock, undefined);
-  assert.equal(tomorrow.scheduledAt, Date.parse('2026-12-30T00:00:00.000Z'));
-  assert.equal(tomorrow.scheduledPrecision, 'exact');
-  assert.equal(tomorrow.scheduledRelation, 'by');
-  assert.equal(tomorrow.schedule.at, tomorrow.scheduledAt);
-  assert.equal(tomorrow.schedule.precision, 'exact');
-  assert.equal(tomorrow.schedule.relation, 'by');
-  assert.equal(tomorrow.scheduleInheritedClock, true);
-  assert.equal(tomorrow.schedule.inheritedFrom, SPY_ID);
-  assert.equal(new Date(tomorrow.scheduledAt + 8 * HOUR).toISOString(), '2026-12-30T08:00:00.000Z');
-
-  // A day-only target two Pacific dates after the clock source must not inherit.
-  const crossDay = {
-    cycles: [
-      followPayload.cycles[0],
-      { schedule: { tweetId: FOLLOW_UP_ID, date: '2026-12-30', time: null, precision: 'day', relation: 'unknown' }, confidence: 0.8 },
-    ],
-  };
-  const crossResult = validateLlmResult(crossDay, followItems, FOLLOW_NOW);
-  const crossFollow = crossResult.cycles.find(cycle => cycle.scheduleTweetId === FOLLOW_UP_ID);
-  assert.equal(crossFollow.scheduledAt, endOfLocalDay(2026, 12, 30, ZONE));
-  assert.equal(crossFollow.scheduledPrecision, 'day');
-  assert.equal(crossFollow.scheduleInheritedClock, undefined);
-
-  // If the model only mentions the follow-up, a prior deterministic clock
-  // source passed as priorCycles can still normalize the schedule.
-  const onlyFollowPayload = { cycles: [followPayload.cycles[1]] };
-  const withoutPrior = validateLlmResult(onlyFollowPayload, followItems, FOLLOW_NOW).cycles[0];
-  assert.equal(withoutPrior.scheduledAt, endOfLocalDay(2026, 12, 29, ZONE));
-  assert.equal(withoutPrior.scheduledPrecision, 'day');
-  const priorCycles = [{
-    id: 'cycle-prior',
-    scheduledPrecision: 'exact',
-    scheduledAt: Date.parse('2026-12-29T00:00:00.000Z'),
-    scheduleTweetAt: spywareReset.createdMs,
-    scheduleTweetId: SPY_ID,
-    scheduledRelation: 'by',
-  }];
-  const withPrior = validateLlmResult(onlyFollowPayload, followItems, FOLLOW_NOW, priorCycles).cycles[0];
-  assert.equal(withPrior.scheduledAt, Date.parse('2026-12-30T00:00:00.000Z'));
-  assert.equal(withPrior.scheduledPrecision, 'exact');
-  assert.equal(withPrior.scheduledRelation, 'by');
-  assert.equal(withPrior.scheduleInheritedClock, true);
-  assert.equal(withPrior.schedule.inheritedFrom, SPY_ID);
-  // A clock source published after the day-only tweet cannot be used.
-  const futureSource = [{ ...priorCycles[0], scheduleTweetAt: followUpReset.createdMs + 1000 }];
-  const afterSource = validateLlmResult(onlyFollowPayload, followItems, FOLLOW_NOW, futureSource).cycles[0];
-  assert.equal(afterSource.scheduledPrecision, 'day');
-  assert.equal(afterSource.scheduledAt, endOfLocalDay(2026, 12, 29, ZONE));
-});
-
-test('mergeLlmResult: LLM owns selected posts, deterministic rules keep older history', () => {
-  const selected = selectLlmItems(items, NOW, 8);
-  const llmResult = validateLlmResult({ cycles: [validPayload.cycles[0], { start: { tweetId: '2137338978378641753', date: '2026-12-27', time: '16:00' }, duration: { tweetId: '2137338978378641753', minMinutes: 10, maxMinutes: 15 } }] }, selected, NOW);
-  const merged = mergeLlmResult(llmResult, ruleAnalysis, selected, NOW);
-  assert.equal(merged.cycles.length, 6);
-  assert.equal(merged.cycles.filter(cycle => cycle.parsedBy === 'llm').length, 2);
-  const ruleIds = merged.cycles.filter(cycle => cycle.parsedBy !== 'llm').map(cycle => cycle.scheduleTweetId || cycle.doneTweetId);
-  assert.deepEqual(ruleIds.sort(), ['2127647342405054646', '2127987172976529572', '2131494304573215049', '2134162240869916889'].sort());
-  // Selected rule cycles (Dec 25 and 26/27) are replaced by the LLM's cycles.
-  assert.ok(!merged.cycles.some(cycle => cycle.parsedBy !== 'llm' && (cycle.scheduleTweetId === '2136547424890200433' || cycle.scheduleTweetId === '2136595292728484104')));
-  for (let i = 1; i < merged.cycles.length; i++) {
-    const anchor = c => c.scheduleTweetAt ?? c.startTweetAt ?? c.doneTweetAt ?? 0;
-    assert.ok(anchor(merged.cycles[i - 1]) <= anchor(merged.cycles[i]));
+  const user = messages[1].content;
+  assert.match(user, /请逐条判断以下 5 条推文/);
+  assert.match(user, /\[1\]\n发布时间：2026-12-31 12:13（北京时间，UTC\+8）\n正文：\nI want to say/);
+  assert.match(user, /\[4\]\n发布时间：2027-01-01 06:10（北京时间，UTC\+8）\n正文：\n5pm PST/);
+  assert.match(user, /\[5\]\n发布时间：2027-01-01 09:10（北京时间，UTC\+8）/);
+  for (let i = 1; i <= 5; i++) assert.match(user, new RegExp(i + '：YYYY-MM-DD HH:mm 或 没有'));
+  for (const forbidden of ['2138759663550452084', '999', 'QUOTED', 'RSS-ONLY', 'HTML-ONLY']) {
+    assert.equal(user.includes(forbidden), false, 'must not send ' + forbidden);
   }
-  const llmEvents = merged.events.filter(event => event.parsedBy === 'llm');
-  assert.equal(llmEvents.length, llmResult.events.length);
-  const cutoff = Math.min(...selected.map(item => item.createdMs));
-  const oldEvents = merged.events.filter(event => event.parsedBy !== 'llm');
-  assert.ok(oldEvents.length > 0);
-  assert.ok(oldEvents.every(event => event.createdMs < cutoff));
-  for (let i = 1; i < merged.events.length; i++) assert.ok(merged.events[i - 1].createdMs >= merged.events[i].createdMs);
+  assert.equal(beijingStamp(Date.parse('2026-12-31T22:10:14Z')), '2027-01-01 06:10');
+  assert.equal(LLM_SYSTEM_PROMPT.includes('例如北京时间 2027-01-01 06:10'), true);
+  assert.equal(LLM_SYSTEM_PROMPT.includes('下一次该钟点') || LLM_SYSTEM_PROMPT.includes('次日该钟点'), true);
 });
 
-test('analyzeWithLlm: disabled, not configured and no input fall back without calling the model', async () => {
-  let calls = 0;
-  const callModel = async () => { calls += 1; return completion(validPayload); };
-  const disabled = await analyzeWithLlm({ items, now: NOW, ruleAnalysis, llmOptions: { llmEnabled: false }, callModel });
-  assert.equal(disabled.analysis.parser, 'rules');
+test('Chinese and strict answers parse as Beijing wall time', () => {
+  assert.deepEqual(parseLlmTimeAnswer('2027-01-02 09:00'), {
+    kind: 'time', raw: '2027-01-02 09:00', time: '2027-01-02 09:00', at: Date.parse('2027-01-02T01:00:00Z'),
+  });
+  assert.equal(parseLlmTimeAnswer('北京时间：2027年1月2日 09:00前').at, Date.parse('2027-01-02T01:00:00Z'));
+  assert.equal(parseLlmTimeAnswer('“2027-01-02 09:00（北京时间）”').time, '2027-01-02 09:00');
+  assert.equal(parseLlmTimeAnswer('没有').kind, 'none');
+  assert.equal(parseLlmTimeAnswer('None').kind, 'none');
+  for (const bad of ['', 'tomorrow 5pm', '2027-02-30 09:00', '2027-01-02 25:00', '2027-01-02']) {
+    assert.throws(() => parseLlmTimeAnswer(bad), /LLM returned/);
+  }
+});
+
+test('batch parser accepts numbered lines and rejects missing or invalid lines with raw text', () => {
+  const parsed = parseLlmBatchAnswer('```text\n1：没有\n2：2027-01-02 09:00\n3：北京时间：2027年1月3日 08:30前\n```', 3);
+  assert.equal(parsed.results.length, 3);
+  assert.equal(parsed.results[0].kind, 'none');
+  assert.equal(parsed.results[1].time, '2027-01-02 09:00');
+  assert.equal(parsed.results[2].at, Date.parse('2027-01-03T00:30:00Z'));
+  const byPosition = parseLlmBatchAnswer('2027-01-02 09:00\n没有', 2);
+  assert.equal(byPosition.results[0].kind, 'time');
+  assert.equal(byPosition.results[1].kind, 'none');
+  assert.throws(() => parseLlmBatchAnswer('1：没有\n3：2027-01-02 09:00', 2), error => {
+    assert.match(error.message, /incomplete/);
+    assert.equal(error.rawResponse, '1：没有\n3：2027-01-02 09:00');
+    return true;
+  });
+  assert.throws(() => parseLlmBatchAnswer('1：没有\n2：明天下午', 2), error => {
+    assert.match(error.message, /invalid reset time/);
+    assert.match(error.rawResponse, /明天下午/);
+    return true;
+  });
+});
+
+test('Chat Completions parser supports string and content-array messages', () => {
+  assert.equal(parseChatCompletion({ choices: [{ message: { content: ' 1：没有 ' } }] }).content, '1：没有');
+  assert.equal(parseChatCompletion({ choices: [{ message: { content: [{ type: 'text', text: '1：没有' }] } }] }).content, '1：没有');
+  assert.throws(() => parseChatCompletion('{}'), /no message content/);
+  assert.throws(() => parseChatCompletion({ choices: [] }), /no message content/);
+});
+
+test('5pm PST becomes a new reset at 2027-01-02 09:00 Beijing and is exposed for display', async () => {
+  const result = await analyze(LATEST_FIVE, LATEST_ANSWER);
+  assert.equal(result.calls.length, 1);
+  assert.equal(result.meta.enabled, true);
+  assert.equal(result.meta.status, 'ok');
+  assert.equal(result.meta.cached, false);
+  assert.equal(result.meta.model, 'gateway-test-model');
+  assert.equal(result.meta.rawResponse, LATEST_ANSWER);
+  assert.equal(result.analysis.parser, 'llm');
+  assert.deepEqual(result.meta.results.map(item => item.index), [1, 2, 3, 4, 5]);
+  assert.deepEqual(result.meta.results.map(item => item.id), LATEST_FIVE.map(item => item.id));
+  assert.deepEqual(result.meta.results.map(item => item.kind), ['none', 'none', 'none', 'time', 'none']);
+  assert.equal(result.meta.results[3].time, '2027-01-02 09:00');
+  assert.equal(result.meta.results[3].at, Date.parse('2027-01-02T01:00:00Z'));
+  assert.equal(result.meta.results[3].raw, '2027-01-02 09:00');
+  assert.equal(result.meta.results[3].text, '5pm PST');
+  assert.equal(result.meta.results[3].createdMs, Date.parse('2026-12-31T22:10:14Z'));
+
+  const cycle = result.analysis.cycles.find(item => item.scheduleTweetId === '2138759663550452084');
+  assert.ok(cycle, 'model answer should create the missing reset cycle');
+  assert.equal(cycle.scheduledAt, Date.parse('2027-01-02T01:00:00Z'));
+  assert.equal(cycle.scheduleLlmCreated, true);
+  assert.equal(cycle.scheduleLlmNormalized, true);
+  assert.equal(cycle.scheduledRelation, 'at');
+  assert.equal(cycle.startAt, null);
+  assert.equal(cycle.doneAt, null);
+  const event = result.analysis.events.find(item => item.id === '2138759663550452084');
+  assert.deepEqual(event.kinds, ['schedule']);
+  assert.equal(event.scheduledAt, cycle.scheduledAt);
+});
+
+test('rules-only and disabled configurations never call the model', async () => {
+  const disabled = await analyze(LATEST_FIVE, LATEST_ANSWER, { ...CFG, llmEnabled: false });
+  assert.equal(disabled.calls.length, 0);
   assert.equal(disabled.meta.status, 'disabled');
-  assert.equal(disabled.meta.enabled, false);
-  assert.equal(disabled.analysis.cycles.length, 7);
-  assert.equal(calls, 0);
+  assert.equal(disabled.analysis.parser, 'rules');
+  assert.equal(disabled.meta.rawResponse, null);
+  assert.deepEqual(disabled.meta.results, []);
+  assert.equal(disabled.analysis.cycles.some(item => item.scheduleTweetId === '2138759663550452084'), false);
 
-  const notConfigured = await analyzeWithLlm({ items, now: NOW, ruleAnalysis, llmOptions: { llmEnabled: true, llmBaseUrl: 'https://example.test/v1', llmModel: '' }, callModel });
-  assert.equal(notConfigured.meta.status, 'not_configured');
-  assert.equal(notConfigured.meta.error, 'No model is available from the Magpie gateway');
-  assert.equal(notConfigured.analysis.parser, 'rules');
-  assert.equal(calls, 0);
+  const unconfigured = await analyze(LATEST_FIVE, LATEST_ANSWER, { ...CFG, 'llmModel': '' });
+  assert.equal(unconfigured.calls.length, 0);
+  assert.equal(unconfigured.meta.status, 'not_configured');
 
-  const empty = await analyzeWithLlm({ items: [], now: NOW, ruleAnalysis, llmOptions: { llmEnabled: true, llmBaseUrl: 'https://example.test/v1', llmModel: 'm' }, callModel });
-  assert.equal(empty.meta.status, 'no_input');
-  assert.equal(empty.analysis.parser, 'rules');
-  assert.equal(calls, 0);
+  const repliesOnly = await analyze([post('r1', '@x hello', '2027-01-01T10:00:00Z')], LATEST_ANSWER);
+  assert.equal(repliesOnly.calls.length, 0);
+  assert.equal(repliesOnly.meta.status, 'no_input');
+  assert.equal(repliesOnly.analysis.parser, 'rules');
 });
 
-test('analyzeWithLlm: success merges cycles, caches by input/config, and refreshes on config change', async () => {
-  let calls = 0;
-  const seen = [];
-  const callModel = async (messages, config) => {
-    calls += 1;
-    seen.push({ messages, config });
-    return completion(validPayload);
-  };
-  const llmOptions = { llmEnabled: true, llmBaseUrl: 'https://example.test/v1', llmModel: 'mock-model', llmApiKey: 'sk-one' };
-  const first = await analyzeWithLlm({ items, now: NOW, ruleAnalysis, llmOptions, callModel });
-  assert.equal(first.meta.status, 'ok');
+test('rule schedule evidence uses later model times but not an earlier normalized guess', async () => {
+  const spyware = post(
+    '2137685978311720999',
+    "We thought about shipping some spyware, but instead we're going to stick to the script and ship a reset by 4pm PST. Enjoy.",
+    '2026-12-28T23:03:48.000Z',
+  );
+  const items = [...LATEST_FIVE.slice(1), spyware].sort((a, b) => b.createdMs - a.createdMs);
+  const now = Date.parse('2026-12-29T02:23:00Z');
+  const canonical = Date.parse('2026-12-30T00:00:00Z');
+  const spyIndex = selectLlmItems(items, now).findIndex(item => item.id === spyware.id);
+  assert.ok(spyIndex >= 0);
+
+  const earlier = await analyze(items, n => {
+    assert.equal(n, 1);
+    return selectLlmItems(items, now).map((item, index) => (index === spyIndex ? '2026-12-29 08:00' : '没有')).join('\n');
+  }, CFG, null, now);
+  assert.equal(earlier.meta.status, 'ok');
+  const earlierCycle = earlier.analysis.cycles.find(item => item.scheduleTweetId === spyware.id);
+  assert.equal(earlierCycle.scheduledAt, canonical);
+  assert.equal(earlier.rules.cycles.find(item => item.scheduleTweetId === spyware.id).scheduledAt, canonical);
+
+  const later = await analyze(items, selectLlmItems(items, now).map((item, index) => (index === spyIndex ? '2026-12-30 09:30' : '没有')).join('\n'), CFG, null, now);
+  const laterCycle = later.analysis.cycles.find(item => item.scheduleTweetId === spyware.id);
+  assert.equal(laterCycle.scheduledAt, Date.parse('2026-12-30T01:30:00Z'));
+  assert.equal(laterCycle.scheduleLlmNormalized, true);
+  assert.equal(laterCycle.scheduleLlmSourceTweetId, spyware.id);
+  const event = later.analysis.events.find(item => item.id === spyware.id);
+  assert.equal(event.scheduledAt, Date.parse('2026-12-30T01:30:00Z'));
+});
+
+test('model answers never turn a rule-detected start into a new schedule', async () => {
+  const items = [
+    post('2136547424890200433', 'Reset lands before 1pm PST today. Hope you have a fabulous day.', '2026-12-25T19:39:35Z'),
+    post('2136595292728484104', 'Mostly propagated. Second reset landing tomorrow by 4pm PST. Enjoy the holidays.', '2026-12-25T22:49:48Z'),
+    post('2136950463580999714', 'It is time', '2026-12-26T22:21:07Z'),
+    post('2136950577896870018', 'Give it 15 mins, should be all set', '2026-12-26T22:21:35Z'),
+  ];
+  const now = Date.parse('2026-12-26T23:00:00Z');
+  const selected = selectLlmItems(items, now);
+  const startIndex = selected.findIndex(item => item.id === '2136950463580999714');
+  assert.ok(startIndex >= 0);
+  const timeForStart = selected.map((item, index) => (index === startIndex ? '2026-12-27 08:00' : '没有')).join('\n');
+  const result = await analyze(items, timeForStart, CFG, null, now);
+  assert.equal(result.meta.status, 'ok');
+  assert.equal(result.meta.results[startIndex].id, '2136950463580999714');
+  assert.equal(result.meta.results[startIndex].kind, 'time');
+  assert.ok(result.rules.cycles.some(item => item.startTweetId === '2136950463580999714'));
+  assert.equal(result.analysis.cycles.length, result.rules.cycles.length);
+  assert.equal(result.analysis.cycles.some(item => item.scheduleTweetId === '2136950463580999714'), false);
+  const event = result.analysis.events.find(item => item.id === '2136950463580999714');
+  assert.ok(event.kinds.includes('start'));
+  assert.equal(event.scheduledAt, undefined);
+});
+
+test('batch cache reuses answers when metadata changes and invalidates on post or model changes', async () => {
+  let count = 0;
+  const answer = () => { count++; return count === 1 ? LATEST_ANSWER : '1：没有\n2：没有\n3：没有\n4：2027-01-03 09:00\n5：没有'; };
+  const first = await analyze(LATEST_FIVE, answer, CFG, null, NOW);
+  assert.equal(first.calls.length, 1);
   assert.equal(first.meta.cached, false);
-  assert.equal(first.meta.model, 'mock-model');
-  assert.equal(first.analysis.parser, 'llm');
-  assert.equal(first.analysis.cycles.length, 1); // all 20 fixture posts are sent, so only the LLM cycle remains
-  assert.equal(first.analysis.cycles.filter(cycle => cycle.parsedBy === 'llm').length, 1);
-  assert.equal(calls, 1);
-  assert.equal(seen[0].messages.length, 2);
-  assert.equal(seen[0].config.apiKey, 'sk-one');
-  assert.match(first.cache.key, /^[0-9a-f]{32}$/);
-  assert.equal(first.cache.model, 'mock-model');
-  assert.deepEqual(first.cache.usage, { total_tokens: 42 });
+  assert.equal(first.meta.updatedAt, NOW);
+  const initialUpdatedAt = first.meta.updatedAt;
 
-  const second = await analyzeWithLlm({ items, now: NOW + 60_000, ruleAnalysis, llmOptions, previousCache: first.cache, callModel });
-  assert.equal(second.meta.status, 'ok');
+  const changedMetrics = LATEST_FIVE.map(item => ({ ...item, likes: item.likes === 123 ? 124 : 123, replies: 42, media: [{ x: 1 }], rss: { rawXml: 'changed' } }));
+  const second = await analyze(changedMetrics, answer, CFG, first.cache, NOW + 5 * 60 * 1000);
+  assert.equal(second.calls.length, 0);
   assert.equal(second.meta.cached, true);
-  assert.equal(second.meta.updatedAt, NOW);
-  assert.equal(second.analysis.parser, 'llm');
-  assert.equal(second.analysis.cycles.length, 1);
-  assert.equal(second.cache, first.cache);
-  assert.equal(calls, 1, 'cache hit must not call the model again');
+  assert.equal(second.meta.updatedAt, initialUpdatedAt);
+  assert.equal(second.meta.rawResponse, LATEST_ANSWER);
+  assert.equal(second.meta.results.length, 5);
+  assert.equal(second.meta.results[3].time, '2027-01-02 09:00');
+  assert.equal(second.analysis.cycles.some(item => item.scheduleTweetId === '2138759663550452084'), true);
 
-  const rotated = await analyzeWithLlm({ items, now: NOW + 120_000, ruleAnalysis, llmOptions: { ...llmOptions, llmApiKey: 'sk-two' }, previousCache: first.cache, callModel });
-  assert.equal(rotated.meta.status, 'ok');
-  assert.equal(rotated.meta.cached, false);
-  assert.notEqual(rotated.cache.key, first.cache.key);
-  assert.equal(calls, 2, 'changing the API key must invalidate the cache');
+  const changedText = changedMetrics.map(item => item.id === '2138759663550452084' ? { ...item, text: '6pm PST' } : item);
+  const third = await analyze(changedText, answer, CFG, second.cache, NOW + 10 * 60 * 1000);
+  assert.equal(third.calls.length, 1);
+  assert.equal(third.meta.cached, false);
+  assert.equal(third.meta.updatedAt, NOW + 10 * 60 * 1000);
+  assert.equal(third.meta.results[3].time, '2027-01-03 09:00');
 
-  const added = [...items, { id: '2139999999999999999', text: 'At 4pm PST tomorrow, reset lands.', createdMs: Date.parse('2026-12-28T07:59:00.000Z'), createdAt: '2026-12-28T07:59:00.000Z', source: 'rss' }];
-  const changedInput = await analyzeWithLlm({ items: added, now: Date.parse('2026-12-28T08:10:00.000Z'), ruleAnalysis, llmOptions, previousCache: first.cache, callModel });
-  assert.equal(changedInput.meta.cached, false);
-  assert.notEqual(changedInput.cache.key, first.cache.key);
-  assert.equal(calls, 3, 'a new tweet must invalidate the cache');
-
-  const metadataChanged = items.map(item => item.id === '2137338978378641753'
-    ? {
-        ...item,
-        rss: {
-          ...item.rss,
-          title: 'changed RSS metadata only',
-          descriptionHtml: item.rss.descriptionHtml + '<p>changed quoted context</p>',
-          rawXml: item.rss.rawXml + ' ',
-        },
-        api: {
-          metrics: { likes: 9999, replies: 888, reposts: 777 },
-          media: [{ type: 'photo', url: 'https://example.test/changed-media.jpg' }],
-          quote: { id: '9999999999999999999', text: 'changed quote' },
-          replying_to: 'somebody',
-        },
-        embed: { changed: true },
-      }
-    : item);
-  const withMetadata = await analyzeWithLlm({ items: metadataChanged, now: Date.parse('2026-12-28T08:20:00.000Z'), ruleAnalysis, llmOptions, previousCache: first.cache, callModel });
-  assert.equal(withMetadata.meta.status, 'ok');
-  assert.equal(withMetadata.meta.cached, true);
-  assert.equal(withMetadata.cache.key, first.cache.key);
-  assert.equal(calls, 3, 'likes, replies, media, quote and RSS metadata changes must not call the model again');
-
-  const editedText = items.map(item => item.id === '2137338978378641753'
-    ? { ...item, text: item.text + ' Additional words.' }
-    : item);
-  const withEditedText = await analyzeWithLlm({ items: editedText, now: Date.parse('2026-12-28T08:30:00.000Z'), ruleAnalysis, llmOptions, previousCache: first.cache, callModel });
-  assert.equal(withEditedText.meta.status, 'ok');
-  assert.equal(withEditedText.meta.cached, false);
-  assert.notEqual(withEditedText.cache.key, first.cache.key);
-  assert.equal(calls, 4, 'a changed post text must invalidate the cache');
-
-  const editedTime = items.map(item => item.id === '2137338978378641753'
-    ? { ...item, createdMs: item.createdMs - 60_000, createdAt: new Date(item.createdMs - 60_000).toISOString() }
-    : item);
-  const withEditedTime = await analyzeWithLlm({ items: editedTime, now: Date.parse('2026-12-28T08:40:00.000Z'), ruleAnalysis, llmOptions, previousCache: first.cache, callModel });
-  assert.equal(withEditedTime.meta.status, 'ok');
-  assert.equal(withEditedTime.meta.cached, false);
-  assert.notEqual(withEditedTime.cache.key, first.cache.key);
-  assert.equal(calls, 5, 'a changed publication time must invalidate the cache');
+  const changedModel = { ...CFG, 'llmModel': 'other/model' };
+  const fourth = await analyze(changedText, answer, changedModel, third.cache, NOW + 5 * 60 * 1000);
+  assert.equal(fourth.calls.length, 1);
+  assert.equal(fourth.meta.cached, false);
+  assert.notEqual(fourth.cache.key, third.cache.key);
+  assert.equal(llmConfigFingerprint(CFG) === llmConfigFingerprint(changedModel), false);
 });
 
-test('analyzeWithLlm: spyware/follow-up tweets resolve to 2026-12-30 00:00 UTC (Asia/Shanghai 08:00) and reuse cache', async () => {
-  let calls = 0;
-  const callModel = async () => { calls += 1; return completion(followPayload); };
-  const resetRules = analyzeTweets(followItems, FOLLOW_NOW);
-  const llmOptions = { llmEnabled: true, llmBaseUrl: 'https://example.test/v1', llmModel: 'mock-model' };
-  const first = await analyzeWithLlm({ items: followItems, now: FOLLOW_NOW, ruleAnalysis: resetRules, llmOptions, callModel });
-  assert.equal(first.meta.status, 'ok');
-  assert.equal(first.meta.cached, false);
-  assert.equal(first.meta.model, 'mock-model');
-  assert.equal(first.analysis.parser, 'llm');
-  assert.equal(calls, 1);
-  const next = first.analysis.cycles.find(cycle => cycle.scheduleTweetId === FOLLOW_UP_ID);
-  assert.ok(next);
-  assert.equal(next.scheduledAt, Date.parse('2026-12-30T00:00:00.000Z'));
-  assert.equal(next.scheduledPrecision, 'exact');
-  assert.equal(next.scheduleInheritedClock, true);
-  assert.equal(next.schedule.inheritedFrom, SPY_ID);
-  const state = summarize(first.analysis, FOLLOW_NOW);
-  assert.equal(state.upcoming?.scheduleTweetId, FOLLOW_UP_ID);
-  assert.equal(state.upcoming?.scheduledAt, Date.parse('2026-12-30T00:00:00.000Z'));
-  assert.equal(new Date(state.upcoming.scheduledAt + 8 * HOUR).toISOString(), '2026-12-30T08:00:00.000Z');
+test('invalid model output falls back to rules while retaining the raw response', async () => {
+  const incomplete = await analyze(LATEST_FIVE, '1：没有\n4：2027-01-02 09:00');
+  assert.equal(incomplete.meta.status, 'error');
+  assert.match(incomplete.meta.error, /incomplete/);
+  assert.equal(incomplete.meta.rawResponse, '1：没有\n4：2027-01-02 09:00');
+  assert.deepEqual(incomplete.meta.results, []);
+  assert.equal(incomplete.analysis.parser, 'rules');
+  assert.equal(incomplete.analysis.cycles.some(item => item.scheduleTweetId === '2138759663550452084'), false);
 
-  const second = await analyzeWithLlm({ items: followItems, now: FOLLOW_NOW + 60_000, ruleAnalysis: resetRules, llmOptions, previousCache: first.cache, callModel });
-  assert.equal(second.meta.status, 'ok');
-  assert.equal(second.meta.cached, true);
-  assert.equal(second.meta.updatedAt, FOLLOW_NOW);
-  assert.equal(calls, 1);
-  assert.equal(second.analysis.cycles.find(cycle => cycle.scheduleTweetId === FOLLOW_UP_ID)?.scheduledAt, Date.parse('2026-12-30T00:00:00.000Z'));
+  const tooFar = await analyze(LATEST_FIVE, '1：没有\n2：没有\n3：没有\n4：2030-01-01 09:00\n5：没有');
+  assert.equal(tooFar.meta.status, 'error');
+  assert.match(tooFar.meta.error, /too far/);
+  assert.equal(tooFar.meta.rawResponse, '1：没有\n2：没有\n3：没有\n4：2030-01-01 09:00\n5：没有');
+  assert.equal(tooFar.analysis.parser, 'rules');
+
+  const network = await analyze(LATEST_FIVE, new Error('gateway timeout'));
+  assert.equal(network.meta.status, 'error');
+  assert.equal(network.meta.error, 'gateway timeout');
+  assert.equal(network.meta.rawResponse, null);
+  assert.equal(network.analysis.parser, 'rules');
 });
 
-test('analyzeWithLlm: model/network/invalid JSON failures fall back to deterministic rules', async () => {
-  const llmOptions = { llmEnabled: true, llmBaseUrl: 'https://example.test/v1', llmModel: 'mock-model' };
-  const thrown = await analyzeWithLlm({ items, now: NOW, ruleAnalysis, llmOptions, callModel: async () => { throw new Error('boom'); } });
-  assert.equal(thrown.meta.status, 'error');
-  assert.equal(thrown.meta.error, 'boom');
-  assert.equal(thrown.analysis.parser, 'rules');
-  assert.equal(thrown.analysis.cycles.length, 7);
-  assert.equal(thrown.cache, null);
-
-  const invalidJson = await analyzeWithLlm({ items, now: NOW, ruleAnalysis, llmOptions, callModel: async () => ({ choices: [{ message: { content: 'sorry, no json' } }] }) });
-  assert.equal(invalidJson.meta.status, 'error');
-  assert.match(invalidJson.meta.error, /JSON/);
-  assert.equal(invalidJson.analysis.parser, 'rules');
-  assert.equal(invalidJson.analysis.cycles.length, 7);
-
-  const missingCall = await analyzeWithLlm({ items, now: NOW, ruleAnalysis, llmOptions, callModel: null });
-  assert.equal(missingCall.meta.status, 'error');
-  assert.equal(missingCall.meta.error, 'LLM call is not available');
-  assert.equal(missingCall.analysis.parser, 'rules');
-});
-
-test('Magpie gateway catalog: lists providers/models and resolves gateway selection', async (t) => {
-  const requests = [];
-  const server = http.createServer((req, res) => {
-    requests.push({ url: req.url, headers: req.headers });
-    if (req.url === '/v1/models') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ data: [
-        { id: 'commandcode/deepseek/deepseek-v4.1-flash', owned_by: 'commandcode', name: 'DeepSeek V4.1 Flash', magpie_label: 'DeepSeek V4.1 Flash (latest) · CC Api' },
-        { id: 'codex/gpt-6-luna', owned_by: 'codex', name: 'gpt-6-luna' },
-        { id: 'codex/gpt-5.6-luna', owned_by: 'codex', name: 'gpt-5.6-luna' },
-        { id: 'commandcode/deepseek/deepseek-v4.1-flash', owned_by: 'commandcode', magpie_label: 'duplicate' },
-      ] }));
-      return;
-    }
-    res.writeHead(404); res.end('not found');
+test('configuration reads the Magpie gateway fields and ignores legacy manual keys', () => {
+  assert.deepEqual(llmConfigFromOptions({ ...CFG, baseUrl: 'https://wrong.example', model: 'wrong/model', apiKey: 'wrong' }), {
+    enabled: true, provider: 'codex', baseUrl: 'http://127.0.0.1:3425/v1', model: 'test/model', apiKey: 'magpie',
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const port = server.address().port;
-  const savedAddr = process.env.MAGPIE_ADDR;
-  const savedKey = process.env.MAGPIE_LOCAL_KEY;
-  const savedHostKey = process.env.MAGPIE_KEY;
-  t.after(() => {
-    if (savedAddr === undefined) delete process.env.MAGPIE_ADDR; else process.env.MAGPIE_ADDR = savedAddr;
-    if (savedKey === undefined) delete process.env.MAGPIE_LOCAL_KEY; else process.env.MAGPIE_LOCAL_KEY = savedKey;
-    if (savedHostKey === undefined) delete process.env.MAGPIE_KEY; else process.env.MAGPIE_KEY = savedHostKey;
-  });
-  process.env.MAGPIE_ADDR = `127.0.0.1:${port}/`;
-  process.env.MAGPIE_LOCAL_KEY = 'local-test-key';
-  delete process.env.MAGPIE_KEY;
-  const catalog = await _internal.fetchGatewayCatalog();
-  assert.equal(catalog.available, true);
-  assert.equal(catalog.error, null);
-  assert.equal(catalog.baseUrl, `http://127.0.0.1:${port}`);
-  assert.equal(catalog.models.length, 3);
-  assert.deepEqual(catalog.models[0], {
-    id: 'commandcode/deepseek/deepseek-v4.1-flash',
-    provider: 'commandcode',
-    providerName: 'CC Api',
-    label: 'DeepSeek V4.1 Flash (latest) · CC Api',
-    name: 'DeepSeek V4.1 Flash',
-  });
-  assert.equal(catalog.models[1].providerName, 'codex');
-  assert.equal(requests[0].url, '/v1/models');
-  assert.equal(requests[0].headers.authorization, 'Bearer local-test-key');
-
-  const base = { enabled: true, provider: '', baseUrl: '', model: '', apiKey: '' };
-  const auto = _internal.withGatewayConfig(base, catalog);
-  assert.equal(auto.baseUrl, `http://127.0.0.1:${port}/v1`);
-  assert.equal(auto.apiKey, 'local-test-key');
-  assert.equal(auto.model, 'commandcode/deepseek/deepseek-v4.1-flash');
-  const byProvider = _internal.withGatewayConfig({ ...base, provider: 'codex' }, catalog);
-  assert.equal(byProvider.model, 'codex/gpt-6-luna');
-  assert.equal(byProvider.provider, 'codex');
-  const explicit = _internal.withGatewayConfig({ ...base, model: 'codex/gpt-5.6-luna' }, catalog);
-  assert.equal(explicit.model, 'codex/gpt-5.6-luna');
-  const missingProvider = _internal.withGatewayConfig({ ...base, provider: 'nope' }, catalog);
-  assert.equal(missingProvider.model, '');
-
-  const kept = _internal.keepGatewayCatalog({ available: false, error: 'down', fetchedAt: 1, baseUrl: 'http://x', models: [] }, catalog);
-  assert.equal(kept.available, false);
-  assert.match(kept.error, /down/);
-  assert.deepEqual(kept.models, catalog.models);
-
-  process.env.MAGPIE_ADDR = 'http://127.0.0.1:1';
-  const failed = await _internal.fetchGatewayCatalog();
-  assert.equal(failed.available, false);
-  assert.equal(failed.models.length, 0);
-  assert.ok(failed.error && failed.error.length > 0);
-  assert.equal(_internal.gatewayBaseUrl(), 'http://127.0.0.1:1');
-  process.env.MAGPIE_ADDR = `http://127.0.0.1:${port}/`;
-  assert.equal(_internal.gatewayBaseUrl(), `http://127.0.0.1:${port}`);
-  assert.equal(_internal.gatewayKey(), 'local-test-key');
-  delete process.env.MAGPIE_LOCAL_KEY;
-  process.env.MAGPIE_KEY = 'host-key';
-  assert.equal(_internal.gatewayKey(), 'host-key');
-});
-
-test('callLlm: posts an OpenAI-compatible request with Authorization and analyzeWithLlm consumes the reply', async (t) => {
-  const requests = [];
-  const server = http.createServer((req, res) => {
-    let body = '';
-    req.setEncoding('utf8');
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => {
-      requests.push({ url: req.url, method: req.method, headers: req.headers, body });
-      if (req.url === '/v1/chat/completions' || req.url === '/bad/v1/chat/completions') {
-        if (req.url === '/bad/v1/chat/completions') {
-          res.writeHead(401, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: 'invalid api key' } }));
-          return;
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(completion(validPayload)));
-        return;
-      }
-      res.writeHead(404);
-      res.end('not found');
-    });
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const port = server.address().port;
-  const base = `http://127.0.0.1:${port}/v1`;
-  const llmOptions = { llmEnabled: true, llmBaseUrl: base, llmModel: 'mock-model', llmApiKey: 'sk-test-secret' };
-  const callModel = (messages, config) => _internal.callLlm(messages, config);
-
-  const ok = await analyzeWithLlm({ items, now: NOW, ruleAnalysis, llmOptions, callModel });
-  assert.equal(ok.meta.status, 'ok');
-  assert.equal(ok.analysis.parser, 'llm');
-  assert.equal(ok.meta.model, 'mock-model');
-  assert.equal(ok.cache.model, 'mock-model');
-  assert.equal(ok.analysis.cycles.filter(cycle => cycle.parsedBy === 'llm').length, 1);
-  assert.equal(requests.length, 1);
-  const req = requests[0];
-  assert.equal(req.method, 'POST');
-  assert.equal(req.url, '/v1/chat/completions');
-  assert.equal(req.headers.authorization, 'Bearer sk-test-secret');
-  assert.match(String(req.headers['content-type']), /^application\/json/i);
-  const sent = JSON.parse(req.body);
-  assert.equal(sent.model, 'mock-model');
-  assert.equal(sent.messages.length, 2);
-  assert.equal(sent.messages[0].role, 'system');
-  assert.equal(sent.messages[1].role, 'user');
-  assert.equal(JSON.parse(sent.messages[1].content).tweets.at(-1).id, '2137338978378641753');
-
-  // Without an API key, no Authorization header is sent (local Ollama style).
-  const noKey = await analyzeWithLlm({ items, now: NOW, ruleAnalysis, llmOptions: { ...llmOptions, llmApiKey: '' }, callModel });
-  assert.equal(noKey.meta.status, 'ok');
-  assert.equal(requests.at(-1).headers.authorization, undefined);
-
-  // Non-2xx HTTP response becomes a useful error and deterministic fallback.
-  const bad = await analyzeWithLlm({ items, now: NOW, ruleAnalysis, llmOptions: { ...llmOptions, llmBaseUrl: `http://127.0.0.1:${port}/bad/v1` }, callModel });
-  assert.equal(bad.meta.status, 'error');
-  assert.match(bad.meta.error, /HTTP 401/);
-  assert.match(bad.meta.error, /invalid api key/);
-  assert.equal(bad.analysis.parser, 'rules');
-  assert.equal(bad.analysis.cycles.length, 7);
+  assert.equal(llmConfigFromOptions({ 'llmModel': 'source/model' }).model, 'source/model');
+  assert.equal(llmConfigFromOptions({ model: 'plain/model' }).model, 'plain/model');
 });

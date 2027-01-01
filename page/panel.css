@@ -342,6 +342,74 @@ select.input option { background: var(--card); color: var(--fg); }
 .primary:disabled { opacity: 0.65; cursor: default; }
 .settings-body .warning { margin: 0; }
 
+/* Model raw response and per-post answers. */
+.llm-results .history-summary { cursor: pointer; }
+.llm-results .chev { transition: transform 0.15s ease; }
+.llm-results[open] .chev { transform: rotate(180deg); }
+.llm-results .llm-model { margin-left: auto; }
+.llm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 13px 13px;
+  border-top: 1px solid var(--line);
+}
+.llm-subhead { font-size: 11px; font-weight: 600; color: var(--muted); }
+.llm-raw {
+  margin: 0;
+  padding: 9px 10px;
+  max-height: 190px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--fg);
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.llm-list { display: flex; flex-direction: column; gap: 2px; }
+.llm-item { padding: 8px 0; border-top: 1px solid var(--line); }
+.llm-item:first-child { border-top: 0; padding-top: 0; }
+.llm-item:last-child { padding-bottom: 0; }
+.llm-item-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.llm-index {
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  background: rgba(127, 127, 127, 0.14);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.llm-post-time { color: var(--muted); font-size: 11px; text-decoration: none; }
+.llm-post-time:hover { color: var(--accent); text-decoration: underline; }
+.llm-answer {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.llm-answer.is-time { color: var(--accent); }
+.llm-answer.is-none { color: var(--muted); font-weight: 500; }
+.llm-item-text {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.llm-body .warning { margin: 0; }
+
 .footnote {
   padding: 0 2px;
   color: var(--muted);
